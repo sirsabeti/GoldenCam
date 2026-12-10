@@ -56,7 +56,7 @@ final class EditRenderer {
         tiny = EditRenderer.scaled(image, maxSide: 180)
         smallScale = small.extent.width / max(image.extent.width, 1)
         let ctx = CIContext()
-        depthFilter = ctx.depthBlurEffectFilter(for: data,
+        depthFilter = ctx.depthBlurEffectFilter(forImageData: data,
                                                 options: [CIImageOption.applyOrientationProperty: true])
 
         let props = image.properties
