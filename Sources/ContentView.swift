@@ -109,6 +109,9 @@ struct ContentView: View {
         .onChange(of: camera.mode) { _, newValue in
             if newValue == .video { finder.cancel() }
         }
+        .onChange(of: currentStop) { _, _ in
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
         .onChange(of: finder.phase) { _, newValue in
             if newValue == .locked { UINotificationFeedbackGenerator().notificationOccurred(.success) }
         }
@@ -120,10 +123,14 @@ struct ContentView: View {
         }
         finder.onZoomRequest = { ratio in
             // Stay within real lenses / full-resolution crops so quality never drops.
+            // Real lenses / full-resolution crops first; digital zoom only when really needed,
+            // and then also ask the user to walk closer.
             let wanted = camera.zoomFactor * ratio
-            let limit = max(camera.qualityZoomLimit, camera.zoomFactor)
-            finder.setNeedsCloser(wanted > limit * 1.15)
-            camera.setZoom(min(wanted, limit), ramp: true) { old, new in
+            let clean = max(camera.qualityZoomLimit, camera.zoomFactor)
+            let needsDigital = wanted > clean * 1.05
+            finder.setNeedsCloser(needsDigital)
+            let zoom = needsDigital ? min(wanted, clean * 2) : wanted
+            camera.setZoom(zoom, ramp: true) { old, new in
                 if old > 0 { finder.zoomed(by: new / old) }
             }
         }
@@ -341,10 +348,11 @@ struct ContentView: View {
             if finder.lost { return ("سوژه گم شد، آروم برگرد سمتش", .orange) }
             guard let f = finder.focal, let t = finder.target else { return ("…", accent) }
             let rule = finder.rule?.title ?? ""
-            return ("\(rule) · " + directionText(focal: f, target: t), accent)
+            let closer = finder.needsCloser ? " · نزدیک‌تر برو" : ""
+            return ("\(rule) · " + directionText(focal: f, target: t) + closer, accent)
         case .locked:
             let rule = finder.rule?.title ?? ""
-            if finder.needsCloser { return ("\(rule) ✓ · برای جزئیات بیشتر نزدیک‌تر برو", .green) }
+            if finder.needsCloser { return ("\(rule) ✓ · زوم دیجیتاله، برای کیفیت بهتر چند قدم نزدیک‌تر برو", .green) }
             return ("\(finder.label ?? "سوژه") روی \(rule) — بزن!", .green)
         }
     }
@@ -361,18 +369,23 @@ struct ContentView: View {
 
     // MARK: - Zoom
 
-    private var zoomPresets: [CGFloat] {
-        if camera.position == .front { return [1, 2] }
-        return camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5]
+    private var isDigitalZoom: Bool {
+        camera.zoomFactor > camera.qualityZoomLimit * 1.01
+    }
+
+    /// Index of the lens stop the current zoom is on (used for a haptic tick when crossing).
+    private var currentStop: Int {
+        let z = camera.displayZoom
+        return camera.lensStops.lastIndex(where: { z >= $0 - 0.02 }) ?? 0
     }
 
     private var zoomBar: some View {
-        let presets = zoomPresets
+        let presets = camera.lensStops
         let current = camera.displayZoom
         return HStack(spacing: 8) {
             ForEach(Array(presets.enumerated()), id: \.offset) { index, z in
                 let next = index + 1 < presets.count ? presets[index + 1] : CGFloat.greatestFiniteMagnitude
-                let active = current >= z - 0.05 && current < next - 0.05
+                let active = current >= z - 0.02 && current < next - 0.02
                 Button {
                     camera.setDisplayZoom(z)
                 } label: {
@@ -384,7 +397,16 @@ struct ContentView: View {
                         .background(Capsule().fill(Color.white.opacity(active ? 0.18 : 0.1)))
                 }
             }
+            if isDigitalZoom {
+                Text("دیجیتال")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Capsule().fill(Color.orange))
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeOut(duration: 0.15), value: isDigitalZoom)
     }
 
     private func zoomLabel(_ v: CGFloat) -> String {

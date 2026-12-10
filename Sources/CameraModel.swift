@@ -131,6 +131,8 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var hasUltraWide = false
     /// Highest zoom (raw factor) that still uses a real lens or full-resolution sensor crop.
     @Published var qualityZoomLimit: CGFloat = 2
+    /// Zoom stops (as shown to the user) where a lens or a full-resolution crop starts.
+    @Published var lensStops: [CGFloat] = [1, 2]
     @Published var toast: String?
     @Published var isRecording = false
     @Published var recordingSeconds = 0
@@ -254,6 +256,11 @@ final class CameraModel: NSObject, ObservableObject {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
             device.setExposureTargetBias(0, completionHandler: nil)
+            // Switch lenses only because of zoom (at fixed points), not because of light or focus distance.
+            if device.isVirtualDevice {
+                device.setPrimaryConstituentDeviceSwitchingBehavior(.restricted,
+                                                                   restrictedSwitchingBehaviorConditions: [.videoZoomChanged])
+            }
             device.unlockForConfiguration()
         } catch {}
 
@@ -277,12 +284,26 @@ final class CameraModel: NSObject, ObservableObject {
         let raw = photoOutput.isAppleProRAWSupported || !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
         let qualityLimit = pos == .front ? base * 1.5 : max(base * 2, switches.last ?? base)
+        var stops: [CGFloat] = []
+        if pos == .front {
+            stops = [1]
+        } else {
+            if ultra { stops.append(0.5) }
+            stops.append(1)
+            stops.append(2)
+            for sw in switches {
+                let d = sw / base
+                if d > 1.05 && !stops.contains(where: { abs($0 - d) < 0.05 }) { stops.append(d) }
+            }
+            stops.sort()
+        }
         // Default resolution: 12 MP (the iPhone camera default), otherwise the largest available.
         let defaultMP = mps.contains(12) ? 12 : (mps.last ?? 12)
 
         DispatchQueue.main.async {
             self.hasUltraWide = ultra
             self.qualityZoomLimit = qualityLimit
+            self.lensStops = stops
             self.baseZoom = base
             self.zoomFactor = zoom
             self.position = pos
