@@ -2,24 +2,24 @@ import SwiftUI
 
 struct SettingsSheet: View {
     @ObservedObject var camera: CameraModel
-    @ObservedObject var ai: AIAnalyzer
     @Binding var overlayColorRaw: String
     @Binding var showLevel: Bool
+    @Binding var reviewAfterShot: Bool
+    @Binding var proMode: Bool
+    @Binding var smartLight: Bool
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("دستیار کادربندی زنده", isOn: $ai.enabled)
-                    Toggle("زوم خودکار", isOn: $ai.autoZoom)
-                    Toggle("نور هوشمند (نوردهی روی چهره)", isOn: $ai.smartLight)
-                    Toggle("ذخیره نسخه کراپ هوشمند", isOn: $camera.saveSmartCrop)
-                    Toggle("بهبود خودکار نور و رنگ", isOn: $camera.autoEnhance)
+                    Toggle("ویرایشگر بعد از هر عکس", isOn: $reviewAfterShot)
+                    Toggle("نور و فوکوس روی سوژه‌ی هوش مصنوعی", isOn: $smartLight)
+                    Toggle("کنترل‌های حرفه‌ای (ISO، شاتر، فوکوس…)", isOn: $proMode)
                 } header: {
-                    Text("هوش مصنوعی")
+                    Text("کلی")
                 } footer: {
-                    Text("همه روی خود گوشی اجرا می‌شود. کراپ هوشمند فقط در عکس عمودی با دوربین پشت ذخیره می‌شود و عکس اصلی هم می‌ماند.")
+                    Text("کنترل‌های حرفه‌ای با دکمه‌ی خورشید بالای صفحه باز می‌شوند.")
                 }
 
                 Section("عکس") {

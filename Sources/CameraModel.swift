@@ -92,12 +92,6 @@ enum VideoResolution: String, CaseIterable, Identifiable {
     }
 }
 
-private struct CaptureContext {
-    var enhance: Bool
-    var crop: CGRect?
-    var heif: Bool
-}
-
 // MARK: - Camera
 
 /// Owns the capture session and every camera setting.
@@ -122,11 +116,11 @@ final class CameraModel: NSObject, ObservableObject {
     private var vFPS = 30
     private var vStab = true
 
-    private let contextLock = NSLock()
-    private var contexts: [Int64: CaptureContext] = [:]
     private var recordTimer: Timer?
 
     weak var previewLayer: AVCaptureVideoPreviewLayer?
+    /// Called on the main thread with every processed (non-RAW) photo.
+    var onPhotoCaptured: ((Data) -> Void)?
 
     // General
     @Published var permissionDenied = false
@@ -146,8 +140,6 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var availableMegapixels: [Int] = []
     @Published var selectedMegapixels = 12
     @Published var quality: PhotoQuality = .quality
-    @Published var autoEnhance = false
-    @Published var saveSmartCrop = false
 
     // Video
     @Published var videoResolution: VideoResolution = .hd1080
@@ -396,17 +388,22 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: Zoom & focus point
 
-    func setZoom(_ factor: CGFloat, ramp: Bool = false) {
+    /// completion (main thread): zoom factor before and after.
+    func setZoom(_ factor: CGFloat, ramp: Bool = false, completion: ((CGFloat, CGFloat) -> Void)? = nil) {
         sessionQueue.async {
             guard let d = self.device else { return }
             let maxZ = min(d.maxAvailableVideoZoomFactor, self.base * 15)
             let z = max(d.minAvailableVideoZoomFactor, min(factor, maxZ))
+            let old = d.videoZoomFactor
             do {
                 try d.lockForConfiguration()
                 if ramp { d.ramp(toVideoZoomFactor: z, withRate: 4) } else { d.videoZoomFactor = z }
                 d.unlockForConfiguration()
             } catch { return }
-            DispatchQueue.main.async { self.zoomFactor = z }
+            DispatchQueue.main.async {
+                self.zoomFactor = z
+                completion?(old, z)
+            }
         }
     }
 
@@ -617,26 +614,26 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: Photo capture
 
-    /// rotationAngle: 90 portrait, 0 / 180 landscape. smartCrop: normalized viewfinder rect.
-    func capturePhoto(rotationAngle: CGFloat, smartCrop: CGRect?) {
+    /// rotationAngle: 90 portrait, 0 / 180 landscape.
+    func capturePhoto(rotationAngle: CGFloat) {
         let format = photoFormat
         let flashMode = flash.avMode
         let mp = selectedMegapixels
         let prio = quality.av
-        let enhance = autoEnhance
-        let crop = (saveSmartCrop && rotationAngle == 90 && position == .back) ? smartCrop : nil
 
         sessionQueue.async {
             guard self.device != nil else { return }
             if let c = self.photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(rotationAngle) {
                 c.videoRotationAngle = rotationAngle
             }
+            if let c = self.photoOutput.connection(with: .video), c.isVideoMirroringSupported {
+                c.automaticallyAdjustsVideoMirroring = false
+                c.isVideoMirrored = self.device?.position == .front
+            }
 
             let settings: AVCapturePhotoSettings
-            var isRaw = false
             if format == .raw, let rawType = self.preferredRawType() {
                 settings = AVCapturePhotoSettings(rawPixelFormatType: rawType)
-                isRaw = true
             } else if format == .heif, self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
                 settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
                 settings.photoQualityPrioritization = prio
@@ -648,14 +645,6 @@ final class CameraModel: NSObject, ObservableObject {
             if let dims = self.photoDims.first(where: { CameraModel.megapixels($0) == mp }) {
                 settings.maxPhotoDimensions = dims
             }
-
-            let ctx = CaptureContext(enhance: enhance && !isRaw,
-                                     crop: isRaw ? nil : crop,
-                                     heif: format == .heif)
-            self.contextLock.lock()
-            self.contexts[settings.uniqueID] = ctx
-            self.contextLock.unlock()
-
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -663,12 +652,6 @@ final class CameraModel: NSObject, ObservableObject {
     private func preferredRawType() -> OSType? {
         let types = photoOutput.availableRawPhotoPixelFormatTypes
         return types.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }) ?? types.first
-    }
-
-    private func takeContext(_ id: Int64) -> CaptureContext? {
-        contextLock.lock()
-        defer { contextLock.unlock() }
-        return contexts.removeValue(forKey: id)
     }
 
     // MARK: Video capture
@@ -712,6 +695,10 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    func savePhotoData(_ data: Data) {
+        savePhotos([data], message: "ذخیره شد ✓")
+    }
+
     private func savePhotos(_ items: [Data], message: String) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -736,7 +723,6 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
-        let ctx = takeContext(photo.resolvedSettings.uniqueID)
         guard error == nil, let data = photo.fileDataRepresentation() else {
             showToast("خطا در عکاسی")
             return
@@ -745,22 +731,13 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             savePhotos([data], message: "RAW ذخیره شد ✓")
             return
         }
-
-        var items: [Data] = []
-        var message = "ذخیره شد ✓"
-        let heif = ctx?.heif ?? true
-        if ctx?.enhance == true, let enhanced = PhotoProcessor.process(data, enhance: true, crop: nil, heif: heif) {
-            items.append(enhanced)
-            message = "ذخیره شد ✓ (بهبود خودکار)"
-        } else {
-            items.append(data)
+        DispatchQueue.main.async {
+            if let handler = self.onPhotoCaptured {
+                handler(data)
+            } else {
+                self.savePhotoData(data)
+            }
         }
-        if let crop = ctx?.crop,
-           let cropped = PhotoProcessor.process(data, enhance: ctx?.enhance ?? false, crop: crop, heif: heif) {
-            items.append(cropped)
-            message += " + کراپ هوشمند"
-        }
-        savePhotos(items, message: message)
     }
 }
 

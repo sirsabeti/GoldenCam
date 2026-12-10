@@ -1,28 +1,37 @@
+import ImageIO
 import SwiftUI
+
+struct EditSession: Identifiable {
+    let id = UUID()
+    let renderer: EditRenderer
+}
 
 struct ContentView: View {
     @StateObject private var camera = CameraModel()
     @StateObject private var level = LevelModel()
-    @StateObject private var ai = AIAnalyzer()
+    @StateObject private var finder = ShotFinder()
 
     @State private var overlay: OverlayKind = .thirds
     @State private var variant = 0
     @AppStorage("overlayColor") private var overlayColorRaw = OverlayColor.white.rawValue
     @AppStorage("showLevel") private var showLevel = true
+    @AppStorage("reviewAfterShot") private var reviewAfterShot = true
+    @AppStorage("proMode") private var proMode = false
+    @AppStorage("smartLight") private var smartLight = true
 
     @State private var pinchStart: CGFloat?
     @State private var shutterFlash = false
     @State private var showSettings = false
-    @State private var showPro = false
+    @State private var showExposure = false
     @State private var proControl: ProControl = .ev
     @State private var timerSeconds = 0
     @State private var countdown = 0
     @State private var focusPoint: CGPoint?
-    @State private var lastAutoZoom = Date.distantPast
-    @State private var lastLightTime = Date.distantPast
-    @State private var lastLightPoint: CGPoint?
+    @State private var editSession: EditSession?
+    @State private var lastData: Data?
+    @State private var lastThumb: UIImage?
 
-    private let accent = Color.red
+    private let accent = Color(red: 1.0, green: 0.84, blue: 0.04)
 
     private var overlayColor: Color {
         (OverlayColor(rawValue: overlayColorRaw) ?? .white).color
@@ -38,15 +47,16 @@ struct ContentView: View {
                     .foregroundStyle(.white)
                     .padding()
             } else {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     topBar
                     viewfinder
                         .frame(maxHeight: .infinity)
-                    overlayPicker
+                    hintLine
+                    zoomBar
                     modePicker
-                    controls
+                    bottomRow
                 }
-                .padding(.bottom, 6)
+                .padding(.bottom, 4)
             }
 
             if let t = camera.toast {
@@ -73,47 +83,79 @@ struct ContentView: View {
         }
         .statusBarHidden(true)
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(camera: camera, ai: ai, overlayColorRaw: $overlayColorRaw, showLevel: $showLevel)
+            SettingsSheet(camera: camera,
+                          overlayColorRaw: $overlayColorRaw,
+                          showLevel: $showLevel,
+                          reviewAfterShot: $reviewAfterShot,
+                          proMode: $proMode,
+                          smartLight: $smartLight)
                 .presentationDetents([.medium, .large])
         }
-        .onAppear {
-            camera.start()
-            camera.attachAnalyzer(ai)
-            level.start()
-            ai.setUsePhi(overlay.prefersPhi)
+        .fullScreenCover(item: $editSession) { session in
+            PhotoEditorView(renderer: session.renderer,
+                            accent: accent,
+                            onSave: { data in
+                                camera.savePhotoData(data)
+                                editSession = nil
+                            },
+                            onDiscard: { editSession = nil })
         }
-        .onChange(of: overlay) { _, newValue in
-            ai.setUsePhi(newValue.prefersPhi)
-        }
+        .onAppear(perform: setup)
+        .onChange(of: overlay) { _, _ in variant = 0 }
         .onChange(of: camera.position) { _, newValue in
-            ai.setMirrored(newValue == .front)
+            finder.setMirrored(newValue == .front)
+            finder.cancel()
         }
         .onChange(of: camera.mode) { _, newValue in
-            if newValue == .video { ai.enabled = false }
+            if newValue == .video { finder.cancel() }
         }
-        .onReceive(ai.$advice) { advice in
-            handleAdvice(advice)
+    }
+
+    private func setup() {
+        camera.onPhotoCaptured = { data in
+            handleCaptured(data)
         }
+        finder.onZoomRequest = { ratio in
+            camera.setZoom(camera.zoomFactor * ratio, ramp: true) { old, new in
+                if old > 0 { finder.zoomed(by: new / old) }
+            }
+        }
+        finder.onFocusRequest = { point in
+            if UserDefaults.standard.object(forKey: "smartLight") as? Bool ?? true {
+                camera.setPointOfInterest(normalized: point, exposureOnly: false)
+            }
+        }
+        camera.start()
+        camera.attachAnalyzer(finder)
+        level.start()
     }
 
     // MARK: - Top bar
 
     private var topBar: some View {
-        HStack(spacing: 16) {
-            iconButton(camera.flash.icon, active: camera.flash != .off) {
-                camera.flash = camera.flash.next
-            }
-            Button {
-                timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
-            } label: {
-                HStack(spacing: 2) {
-                    Image(systemName: "timer")
-                    if timerSeconds > 0 { Text("\(timerSeconds)").font(.caption.bold()) }
+        HStack(spacing: 8) {
+            Menu {
+                Picker("کادر", selection: $overlay) {
+                    ForEach(OverlayKind.allCases) { kind in
+                        Text(kind.title).tag(kind)
+                    }
                 }
-                .font(.title3)
-                .foregroundStyle(timerSeconds > 0 ? accent : .white)
-                .frame(minWidth: 36, minHeight: 36)
+                if overlay.hasVariants {
+                    Button {
+                        variant = (variant + 1) % overlay.variantCount
+                    } label: {
+                        Label(overlay.variantLabel((variant + 1) % overlay.variantCount) ?? "چرخاندن کادر",
+                              systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+            } label: {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.title3)
+                    .foregroundStyle(overlay == .none ? Color.white : accent)
+                    .frame(width: 34, height: 34)
             }
+
+            iconButton("minus", active: showLevel) { showLevel.toggle() }
 
             Spacer()
 
@@ -123,34 +165,35 @@ struct ContentView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .background(Capsule().fill(Color.red))
-            } else {
-                Button {
-                    if camera.mode == .video {
-                        camera.showToast("دستیار هوش مصنوعی در حالت عکس فعال است")
-                    } else {
-                        ai.enabled.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                        Text("AI").font(.subheadline.bold())
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 6)
-                    .background(Capsule().fill(ai.enabled ? accent : Color.white.opacity(0.15)))
+                Spacer()
+            }
+
+            iconButton(camera.flash.icon, active: camera.flash != .off) {
+                camera.flash = camera.flash.next
+            }
+            Button {
+                timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
+            } label: {
+                HStack(spacing: 1) {
+                    Image(systemName: "timer")
+                    if timerSeconds > 0 { Text("\(timerSeconds)").font(.caption2.bold()) }
                 }
+                .font(.title3)
+                .foregroundStyle(timerSeconds > 0 ? accent : .white)
+                .frame(minWidth: 34, minHeight: 34)
             }
-
-            Spacer()
-
-            iconButton("camera.aperture", active: showPro) {
-                withAnimation(.easeOut(duration: 0.2)) { showPro.toggle() }
+            iconButton("sun.max", active: showExposure) {
+                withAnimation(.easeOut(duration: 0.2)) { showExposure.toggle() }
             }
-            iconButton("gearshape", active: false) {
+            iconButton("arrow.triangle.2.circlepath.camera", active: false) {
+                camera.flipCamera()
+            }
+            .disabled(camera.isRecording)
+            iconButton("ellipsis", active: false) {
                 showSettings = true
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
         .frame(height: 44)
     }
 
@@ -159,11 +202,15 @@ struct ContentView: View {
             Image(systemName: name)
                 .font(.title3)
                 .foregroundStyle(active ? accent : .white)
-                .frame(width: 36, height: 36)
+                .frame(width: 34, height: 34)
         }
     }
 
     // MARK: - Viewfinder
+
+    private var finderActive: Bool {
+        camera.mode == .photo && finder.phase != .idle
+    }
 
     private var viewfinder: some View {
         ZStack {
@@ -171,7 +218,6 @@ struct ContentView: View {
                 camera.previewLayer = layer
             })
 
-            // Gesture layer
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(
@@ -184,49 +230,64 @@ struct ContentView: View {
                 )
                 .simultaneousGesture(
                     SpatialTapGesture()
-                        .onEnded { value in
-                            tapToFocus(value.location)
-                        }
+                        .onEnded { value in tapToFocus(value.location) }
                 )
 
             CompositionOverlay(kind: overlay, variant: variant)
-                .stroke(overlayColor.opacity(0.85), lineWidth: 1)
-                .shadow(color: .black.opacity(0.6), radius: 1)
+                .stroke(overlayColor.opacity(0.7), lineWidth: 0.8)
                 .allowsHitTesting(false)
 
-            if ai.enabled, camera.mode == .photo, let advice = ai.advice {
-                AIOverlay(advice: advice, levelDeviation: level.deviation)
-            }
-
-            if showLevel && !level.isFlat {
+            if finderActive {
+                FinderOverlay(finder: finder, tilt: level.tilt, accent: accent)
+            } else if showLevel && !level.isFlat {
                 LevelIndicator(tilt: level.tilt, deviation: level.deviation)
             }
 
             if let fp = focusPoint {
                 RoundedRectangle(cornerRadius: 4)
-                    .stroke(Color.yellow, lineWidth: 1.5)
+                    .stroke(accent, lineWidth: 1.5)
                     .frame(width: 70, height: 70)
                     .position(fp)
                     .allowsHitTesting(false)
             }
 
             if shutterFlash {
-                Color.white.opacity(0.7).allowsHitTesting(false)
+                Color.black.opacity(0.6).allowsHitTesting(false)
             }
 
-            VStack {
-                Spacer()
-                if showPro {
-                    ProPanel(camera: camera, selected: $proControl)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else {
-                    zoomBar
+            if showExposure {
+                VStack {
+                    Spacer()
+                    if proMode {
+                        ProPanel(camera: camera, selected: $proControl)
+                    } else {
+                        exposureBar
+                    }
                 }
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .padding(.bottom, 10)
         }
         .aspectRatio(3.0 / 4.0, contentMode: .fit)
         .clipped()
+    }
+
+    private var exposureBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sun.min")
+            Slider(value: Binding(get: { Double(camera.exposureBias) },
+                                  set: { camera.setBias(Float($0)) }),
+                   in: Double(camera.minBias)...Double(camera.maxBias))
+                .tint(accent)
+            Image(systemName: "sun.max")
+            Text(String(format: "%+.1f", camera.exposureBias))
+                .font(.caption.monospacedDigit())
+                .frame(width: 36)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(Capsule().fill(Color.black.opacity(0.55)))
+        .padding(.horizontal, 12)
     }
 
     private func tapToFocus(_ location: CGPoint) {
@@ -237,91 +298,118 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Hint line
+
+    private var hintLine: some View {
+        let h = hint
+        return Text(h.text)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(h.color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(height: 18)
+            .padding(.horizontal)
+    }
+
+    private var hint: (text: String, color: Color) {
+        let dim = Color.white.opacity(0.6)
+        if camera.mode == .video {
+            return (camera.isRecording ? "در حال ضبط…" : "حالت ویدیو", dim)
+        }
+        switch finder.phase {
+        case .idle:
+            return (finder.message ?? "دوربین رو سمت سوژه بگیر و ✦ رو بزن", dim)
+        case .scanning:
+            return ("در حال پیدا کردن بهترین کادر…  \(finder.countdown)", accent)
+        case .guiding:
+            if finder.lost { return ("سوژه گم شد، آروم برگرد سمتش", .orange) }
+            guard let b = finder.box else { return ("…", accent) }
+            return (directionText(b), accent)
+        case .framing:
+            return ("وسط شد، در حال کادربندی…", accent)
+        case .locked:
+            return ("\(finder.label ?? "سوژه") — آماده‌ست، بزن!", .green)
+        }
+    }
+
+    private func directionText(_ b: CGRect) -> String {
+        let dx = b.midX - 0.5
+        let dy = b.midY - 0.5
+        var parts: [String] = []
+        if dx > 0.06 { parts.append("راست") } else if dx < -0.06 { parts.append("چپ") }
+        if dy > 0.06 { parts.append("پایین") } else if dy < -0.06 { parts.append("بالا") }
+        if parts.isEmpty { return "همین‌جا نگهش دار…" }
+        return "گوشی رو کمی به " + parts.joined(separator: " و ") + " ببر"
+    }
+
     // MARK: - Zoom
 
     private var zoomPresets: [CGFloat] {
         if camera.position == .front { return [1, 2] }
-        return camera.hasUltraWide ? [0.5, 1, 2, 3, 5] : [1, 2, 3, 5]
+        return camera.hasUltraWide ? [0.5, 1, 2, 5] : [1, 2, 5]
     }
 
     private var zoomBar: some View {
-        HStack(spacing: 8) {
-            ForEach(zoomPresets, id: \.self) { z in
-                let active = abs(camera.displayZoom - z) < 0.05
+        let presets = zoomPresets
+        let current = camera.displayZoom
+        return HStack(spacing: 8) {
+            ForEach(Array(presets.enumerated()), id: \.offset) { index, z in
+                let next = index + 1 < presets.count ? presets[index + 1] : CGFloat.greatestFiniteMagnitude
+                let active = current >= z - 0.05 && current < next - 0.05
                 Button {
                     camera.setDisplayZoom(z)
                 } label: {
-                    Text(z < 1 ? ".5" : "\(Int(z))x")
-                        .font(.caption.bold())
-                        .foregroundStyle(active ? accent : .white)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(Color.black.opacity(0.45)))
+                    Text(zoomLabel(active ? current : z) + "×")
+                        .font(.caption2.bold())
+                        .foregroundStyle(active ? accent : .white.opacity(0.8))
+                        .frame(minWidth: 34, minHeight: 34)
+                        .padding(.horizontal, active ? 2 : 0)
+                        .background(Capsule().fill(Color.white.opacity(active ? 0.18 : 0.1)))
                 }
             }
-            Text(String(format: "%.1fx", camera.displayZoom))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Capsule().fill(Color.black.opacity(0.45)))
         }
     }
 
-    // MARK: - Overlay & mode pickers
-
-    private var overlayPicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(OverlayKind.allCases) { kind in
-                    Button {
-                        overlay = kind
-                        variant = 0
-                    } label: {
-                        Text(kind.title)
-                            .font(.footnote.bold())
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .foregroundStyle(.white.opacity(overlay == kind ? 1 : 0.75))
-                            .background(Capsule().fill(overlay == kind ? accent : Color.white.opacity(0.12)))
-                    }
-                }
-            }
-            .padding(.horizontal)
-        }
-        .frame(height: 34)
+    private func zoomLabel(_ v: CGFloat) -> String {
+        if v < 1 { return String(format: ".%d", Int((v * 10).rounded())) }
+        if abs(v - v.rounded()) < 0.05 { return "\(Int(v.rounded()))" }
+        return String(format: "%.1f", v)
     }
+
+    // MARK: - Mode & bottom row
 
     private var modePicker: some View {
-        HStack(spacing: 28) {
+        HStack(spacing: 26) {
             ForEach(CaptureMode.allCases) { m in
                 Button {
                     camera.setMode(m)
                 } label: {
                     Text(m.title)
-                        .font(.subheadline.bold())
-                        .foregroundStyle(camera.mode == m ? Color.yellow : Color.white.opacity(0.7))
+                        .font(.caption.bold())
+                        .foregroundStyle(camera.mode == m ? accent : Color.white.opacity(0.6))
                 }
                 .disabled(camera.isRecording)
             }
         }
     }
 
-    // MARK: - Bottom controls
-
-    private var controls: some View {
+    private var bottomRow: some View {
         HStack {
             Button {
-                variant = (variant + 1) % max(overlay.variantCount, 1)
+                if let d = lastData, let r = EditRenderer(data: d) {
+                    editSession = EditSession(renderer: r)
+                }
             } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.title3)
-                    if let label = overlay.variantLabel(variant) {
-                        Text(label).font(.caption2.bold())
+                ZStack {
+                    if let t = lastThumb {
+                        Image(uiImage: t).resizable().scaledToFill()
+                    } else {
+                        Color.white.opacity(0.12)
                     }
                 }
-                .frame(width: 56, height: 56)
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            .foregroundStyle(overlay.hasVariants ? Color.white : Color.white.opacity(0.25))
-            .disabled(!overlay.hasVariants)
 
             Spacer()
 
@@ -341,17 +429,40 @@ struct ContentView: View {
 
             Spacer()
 
-            Button {
-                camera.flipCamera()
-            } label: {
-                Image(systemName: "arrow.triangle.2.circlepath.camera")
-                    .font(.title2)
-                    .frame(width: 56, height: 56)
-            }
-            .foregroundStyle(.white)
-            .disabled(camera.isRecording)
+            aiButton
         }
         .padding(.horizontal, 28)
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private var aiButton: some View {
+        if camera.mode == .video {
+            Color.clear.frame(width: 52, height: 52)
+        } else {
+            Button {
+                switch finder.phase {
+                case .idle, .locked:
+                    finder.start()
+                default:
+                    finder.cancel()
+                }
+            } label: {
+                Image(systemName: aiIcon)
+                    .font(.title3.bold())
+                    .foregroundStyle(finder.phase == .locked ? Color.black : (finder.phase == .idle ? accent : .white))
+                    .frame(width: 52, height: 52)
+                    .background(Circle().fill(finder.phase == .locked ? accent : Color.white.opacity(0.14)))
+            }
+        }
+    }
+
+    private var aiIcon: String {
+        switch finder.phase {
+        case .idle: return "sparkles"
+        case .locked: return "arrow.clockwise"
+        default: return "xmark"
+        }
     }
 
     // MARK: - Actions
@@ -383,35 +494,33 @@ struct ContentView: View {
 
     private func takePhoto() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        let crop = ai.enabled ? ai.advice?.crop : nil
-        camera.capturePhoto(rotationAngle: level.captureAngle, smartCrop: crop)
-        withAnimation(.easeOut(duration: 0.1)) { shutterFlash = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+        camera.capturePhoto(rotationAngle: level.captureAngle)
+        withAnimation(.easeOut(duration: 0.08)) { shutterFlash = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             withAnimation(.easeIn(duration: 0.2)) { shutterFlash = false }
         }
     }
 
-    /// Auto zoom and face-priority exposure driven by the AI assistant.
-    private func handleAdvice(_ advice: CompositionAdvice?) {
-        guard let advice, ai.enabled, camera.mode == .photo, pinchStart == nil else { return }
-        let now = Date()
-
-        if ai.autoZoom,
-           abs(advice.zoomSuggestion - 1) > 0.15,
-           now.timeIntervalSince(lastAutoZoom) > 1.5 {
-            lastAutoZoom = now
-            camera.setZoom(camera.zoomFactor * advice.zoomSuggestion, ramp: true)
+    private func handleCaptured(_ data: Data) {
+        lastData = data
+        lastThumb = ContentView.thumbnail(data)
+        finder.cancel()
+        if reviewAfterShot, let r = EditRenderer(data: data) {
+            editSession = EditSession(renderer: r)
+        } else {
+            camera.savePhotoData(data)
         }
+    }
 
-        if ai.smartLight, !camera.manualExposure, let face = advice.faceCenter,
-           now.timeIntervalSince(lastLightTime) > 0.7 {
-            let moved = lastLightPoint.map { hypot(face.x - $0.x, face.y - $0.y) > 0.03 } ?? true
-            if moved {
-                lastLightPoint = face
-                lastLightTime = now
-                camera.setPointOfInterest(normalized: face, exposureOnly: true)
-            }
-        }
+    static func thumbnail(_ data: Data) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 200
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     private func timeString(_ s: Int) -> String {

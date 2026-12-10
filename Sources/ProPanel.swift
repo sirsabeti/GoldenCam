@@ -30,7 +30,7 @@ struct ProPanel: View {
                             .font(.caption2.bold())
                             .lineLimit(1)
                             .padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(Capsule().fill(selected == c ? Color.red : Color.white.opacity(0.15)))
+                            .background(Capsule().fill(selected == c ? Color.yellow : Color.white.opacity(0.15)))
                             .foregroundStyle(.white)
                     }
                 }
@@ -136,10 +136,10 @@ struct ProPanel: View {
                 Text("AUTO")
                     .font(.caption2.bold())
                     .padding(.horizontal, 6).padding(.vertical, 4)
-                    .background(Capsule().fill(isAuto ? Color.red : Color.white.opacity(0.2)))
+                    .background(Capsule().fill(isAuto ? Color.yellow : Color.white.opacity(0.2)))
             }
             content()
-                .tint(.red)
+                .tint(.yellow)
             Text(value)
                 .font(.caption.monospacedDigit())
                 .frame(width: 58)
