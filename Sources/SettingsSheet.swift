@@ -16,10 +16,12 @@ struct SettingsSheet: View {
                     Toggle("ویرایشگر بعد از هر عکس", isOn: $reviewAfterShot)
                     Toggle("نور و فوکوس روی سوژه‌ی هوش مصنوعی", isOn: $smartLight)
                     Toggle("کنترل‌های حرفه‌ای (ISO، شاتر، فوکوس…)", isOn: $proMode)
+                    Toggle("ماکروی خودکار (نزدیک شدن ← لنز فوق‌عریض)", isOn: Binding(get: { camera.autoMacro },
+                                                                                   set: { camera.setAutoMacro($0) }))
                 } header: {
                     Text("کلی")
                 } footer: {
-                    Text("کنترل‌های حرفه‌ای با دکمه‌ی خورشید بالای صفحه باز می‌شوند.")
+                    Text("کنترل‌های حرفه‌ای با دکمه‌ی خورشید بالای صفحه باز می‌شوند. اگه ماکروی خودکار خاموش باشه، لنزها فقط در نقطه‌های ثابت زوم عوض می‌شوند.")
                 }
 
                 Section("عکس") {

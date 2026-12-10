@@ -107,7 +107,7 @@ struct ContentView: View {
             finder.cancel()
         }
         .onChange(of: camera.mode) { _, newValue in
-            if newValue == .video { finder.cancel() }
+            if !newValue.isPhoto { finder.cancel() }
         }
         .onChange(of: currentStop) { _, _ in
             UISelectionFeedbackGenerator().selectionChanged()
@@ -120,6 +120,11 @@ struct ContentView: View {
     private func setup() {
         camera.onPhotoCaptured = { data in
             handleCaptured(data)
+        }
+        camera.onLiveSaved = { data in
+            lastData = data
+            lastThumb = ContentView.thumbnail(data)
+            finder.cancel()
         }
         finder.onZoomRequest = { ratio in
             // Stay within real lenses / full-resolution crops so quality never drops.
@@ -169,7 +174,13 @@ struct ContentView: View {
                     .frame(width: 34, height: 34)
             }
 
-            iconButton("minus", active: showLevel) { showLevel.toggle() }
+            if camera.mode == .photo && camera.liveSupported {
+                iconButton(camera.livePhoto ? "livephoto" : "livephoto.slash", active: camera.livePhoto) {
+                    camera.setLivePhoto(!camera.livePhoto)
+                }
+            } else {
+                iconButton("minus", active: showLevel) { showLevel.toggle() }
+            }
 
             Spacer()
 
@@ -223,7 +234,7 @@ struct ContentView: View {
     // MARK: - Viewfinder
 
     private var finderActive: Bool {
-        camera.mode == .photo && finder.phase != .idle
+        camera.mode.isPhoto && finder.phase != .idle
     }
 
     private var viewfinder: some View {
@@ -262,6 +273,22 @@ struct ContentView: View {
                 FinderOverlay(finder: finder, tilt: level.tilt, accent: accent)
             } else if showLevel && !level.isFlat {
                 LevelIndicator(tilt: level.tilt, deviation: level.deviation)
+            }
+
+            if isMacro {
+                VStack {
+                    HStack {
+                        Label("ماکرو", systemImage: "camera.macro")
+                            .font(.caption.bold())
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Capsule().fill(Color.green))
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .allowsHitTesting(false)
             }
 
             if let fp = focusPoint {
@@ -334,8 +361,21 @@ struct ContentView: View {
 
     private var hint: (text: String, color: Color) {
         let dim = Color.white.opacity(0.6)
-        if camera.mode == .video {
-            return (camera.isRecording ? "در حال ضبط…" : "حالت ویدیو", dim)
+        switch camera.mode {
+        case .video:
+            return (camera.isRecording ? "در حال ضبط…" : "ویدیو", dim)
+        case .slomo:
+            let fps = camera.slomoFPS > 0 ? "\(camera.slomoFPS) فریم" : "این لنز اسلوموشن ندارد"
+            return (camera.isRecording ? "در حال ضبط اسلوموشن…" : "اسلوموشن · \(fps)", dim)
+        case .timelapse:
+            return (camera.isRecording ? "در حال ضبط تایم‌لپس… گوشی رو ثابت نگه دار" : "تایم‌لپس · هر نیم ثانیه یک فریم", dim)
+        case .portrait:
+            if finder.phase == .idle {
+                let note = camera.depthSupported ? "بلور پس‌زمینه رو بعد از عکس تو ویرایشگر تنظیم کن" : "این دوربین عمق نمی‌گیرد"
+                return (finder.message ?? "پرتره · " + note, dim)
+            }
+        case .photo:
+            break
         }
         switch finder.phase {
         case .idle:
@@ -369,6 +409,12 @@ struct ContentView: View {
 
     // MARK: - Zoom
 
+    /// iOS jumped to the ultra wide while the zoom says 1× or more: a close-up (macro) shot.
+    private var isMacro: Bool {
+        camera.position == .back && camera.lens == .auto &&
+            camera.activeConstituent == .builtInUltraWideCamera && camera.displayZoom >= 0.95
+    }
+
     private var isDigitalZoom: Bool {
         camera.zoomFactor > camera.qualityZoomLimit * 1.01
     }
@@ -383,6 +429,28 @@ struct ContentView: View {
         let presets = camera.lensStops
         let current = camera.displayZoom
         return HStack(spacing: 8) {
+            if camera.position == .back && camera.availableLenses.count > 1 && camera.mode != .slomo {
+                Menu {
+                    ForEach(camera.availableLenses) { l in
+                        Button {
+                            camera.setLens(l)
+                        } label: {
+                            if camera.lens == l {
+                                Label(l.title, systemImage: "checkmark")
+                            } else {
+                                Text(l.title)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(camera.lens.short)
+                        .font(.caption2.bold())
+                        .foregroundStyle(camera.lens == .auto ? Color.white.opacity(0.8) : Color.black)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 34)
+                        .background(Capsule().fill(camera.lens == .auto ? Color.white.opacity(0.1) : accent))
+                }
+            }
             ForEach(Array(presets.enumerated()), id: \.offset) { index, z in
                 let next = index + 1 < presets.count ? presets[index + 1] : CGFloat.greatestFiniteMagnitude
                 let active = current >= z - 0.02 && current < next - 0.02
@@ -418,7 +486,7 @@ struct ContentView: View {
     // MARK: - Mode & bottom row
 
     private var modePicker: some View {
-        HStack(spacing: 26) {
+        HStack(spacing: 20) {
             ForEach(CaptureMode.allCases) { m in
                 Button {
                     camera.setMode(m)
@@ -455,7 +523,7 @@ struct ContentView: View {
             Button(action: shutterTapped) {
                 ZStack {
                     Circle().stroke(Color.white, lineWidth: 4).frame(width: 76, height: 76)
-                    if camera.mode == .video {
+                    if camera.mode.records {
                         RoundedRectangle(cornerRadius: camera.isRecording ? 6 : 31)
                             .fill(Color.red)
                             .frame(width: camera.isRecording ? 30 : 62, height: camera.isRecording ? 30 : 62)
@@ -476,7 +544,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var aiButton: some View {
-        if camera.mode == .video {
+        if !camera.mode.isPhoto {
             Color.clear.frame(width: 52, height: 52)
         } else {
             Button {
@@ -507,7 +575,7 @@ struct ContentView: View {
     // MARK: - Actions
 
     private func shutterTapped() {
-        if camera.mode == .video {
+        if camera.mode.records {
             camera.toggleRecording(rotationAngle: level.captureAngle)
             return
         }

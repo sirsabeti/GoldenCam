@@ -12,8 +12,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: GoldenCam
-        CFBundleShortVersionString: "3.2"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "4.0"
+        CFBundleVersion: "6"
         NSCameraUsageDescription: "برای نمایش تصویر دوربین و عکاسی"
         NSPhotoLibraryAddUsageDescription: "برای ذخیره عکس‌ها و ویدیوها در گالری"
         NSMicrophoneUsageDescription: "برای ضبط صدای ویدیو"
@@ -27,8 +27,8 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "3.2"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "4.0"
+        CURRENT_PROJECT_VERSION: "6"
 schemes:
   GoldenCam:
     build:

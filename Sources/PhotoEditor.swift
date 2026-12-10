@@ -42,6 +42,11 @@ final class EditRenderer {
     private let model: String
     private let specsLine: String
     private let context = CIContext()
+    /// Apple's portrait blur, built from the depth data embedded in the photo.
+    private let depthFilter: CIFilter?
+    private let smallScale: CGFloat
+    let queue = DispatchQueue(label: "goldencam.editor")
+    var hasDepth: Bool { depthFilter != nil }
 
     init?(data: Data) {
         guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
@@ -49,6 +54,10 @@ final class EditRenderer {
         full = image
         small = EditRenderer.scaled(image, maxSide: 1400)
         tiny = EditRenderer.scaled(image, maxSide: 180)
+        smallScale = small.extent.width / max(image.extent.width, 1)
+        let ctx = CIContext()
+        depthFilter = ctx.depthBlurEffectFilter(for: data,
+                                                options: [CIImageOption.applyOrientationProperty: true])
 
         let props = image.properties
         let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
@@ -74,9 +83,20 @@ final class EditRenderer {
 
     // MARK: Output
 
-    func preview(filter: EditFilter, frame: EditFrame) -> UIImage? {
-        let img = EditRenderer.apply(filter, to: small)
-        guard let cg = context.createCGImage(img, from: small.extent) else { return nil }
+    /// The photo with the portrait blur applied (blur 0 = none).
+    private func base(_ fallback: CIImage, scale: CGFloat, blur: Float) -> CIImage {
+        guard blur > 0, let f = depthFilter else { return fallback }
+        f.setValue(blur, forKey: "inputAperture")
+        f.setValue(scale, forKey: "inputScaleFactor")
+        guard let out = f.outputImage else { return fallback }
+        let moved = out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
+        return moved.cropped(to: CGRect(origin: .zero, size: fallback.extent.size))
+    }
+
+    func preview(filter: EditFilter, frame: EditFrame, blur: Float = 0) -> UIImage? {
+        let source = base(small, scale: smallScale, blur: blur)
+        let img = EditRenderer.apply(filter, to: source)
+        guard let cg = context.createCGImage(img, from: source.extent) else { return nil }
         return compose(cg, frame: frame)
     }
 
@@ -86,9 +106,9 @@ final class EditRenderer {
         return UIImage(cgImage: cg)
     }
 
-    func export(filter: EditFilter, frame: EditFrame) -> Data? {
-        if filter == .original && frame == .none { return data }
-        let img = EditRenderer.apply(filter, to: full)
+    func export(filter: EditFilter, frame: EditFrame, blur: Float = 0) -> Data? {
+        if filter == .original && frame == .none && blur == 0 { return data }
+        let img = EditRenderer.apply(filter, to: base(full, scale: 1, blur: blur))
         let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         guard let cg = context.createCGImage(img, from: full.extent, format: .RGBA8, colorSpace: cs) else { return nil }
         return compose(cg, frame: frame).jpegData(compressionQuality: 0.93)
@@ -260,6 +280,7 @@ struct PhotoEditorView: View {
     @State private var thumbs: [EditFilter: UIImage] = [:]
     @State private var busy = false
     @State private var renderID = 0
+    @State private var blur: Float = 0
 
     var body: some View {
         ZStack {
@@ -278,6 +299,22 @@ struct PhotoEditorView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
+                if renderer.hasDepth {
+                    HStack(spacing: 10) {
+                        Image(systemName: "f.cursive")
+                        Text("پرتره").font(.caption.bold())
+                        Slider(value: Binding(get: { Double(blur) }, set: { blur = Float($0) }),
+                               in: 0...16, step: 0.5) { editing in
+                            if !editing { refresh() }
+                        }
+                        .tint(accent)
+                        Text(blur == 0 ? "خاموش" : String(format: "%.1f", blur))
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 40)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                }
                 filterRow
                 frameRow
 
@@ -311,6 +348,7 @@ struct PhotoEditorView: View {
         }
         .statusBarHidden(true)
         .onAppear {
+            if renderer.hasDepth { blur = 5 }
             refresh()
             makeThumbs()
         }
@@ -373,9 +411,10 @@ struct PhotoEditorView: View {
         let id = renderID
         let f = filter
         let fr = frame
+        let b = blur
         let r = renderer
-        DispatchQueue.global(qos: .userInitiated).async {
-            let img = r.preview(filter: f, frame: fr)
+        r.queue.async {
+            let img = r.preview(filter: f, frame: fr, blur: b)
             DispatchQueue.main.async {
                 if id == renderID { preview = img }
             }
@@ -384,7 +423,7 @@ struct PhotoEditorView: View {
 
     private func makeThumbs() {
         let r = renderer
-        DispatchQueue.global(qos: .utility).async {
+        r.queue.async {
             var result: [EditFilter: UIImage] = [:]
             for f in EditFilter.allCases {
                 if let t = r.thumbnail(filter: f) { result[f] = t }
@@ -397,9 +436,10 @@ struct PhotoEditorView: View {
         busy = true
         let f = filter
         let fr = frame
+        let b = blur
         let r = renderer
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = r.export(filter: f, frame: fr)
+        r.queue.async {
+            let data = r.export(filter: f, frame: fr, blur: b)
             DispatchQueue.main.async {
                 busy = false
                 if let data { onSave(data) } else { onDiscard() }
