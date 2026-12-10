@@ -129,6 +129,8 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var zoomFactor: CGFloat = 1
     @Published var baseZoom: CGFloat = 1
     @Published var hasUltraWide = false
+    /// Highest zoom (raw factor) that still uses a real lens or full-resolution sensor crop.
+    @Published var qualityZoomLimit: CGFloat = 2
     @Published var toast: String?
     @Published var isRecording = false
     @Published var recordingSeconds = 0
@@ -273,9 +275,14 @@ final class CameraModel: NSObject, ObservableObject {
             if !mps.contains(m) { mps.append(m) }
         }
         let raw = photoOutput.isAppleProRAWSupported || !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+        let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+        let qualityLimit = pos == .front ? base * 1.5 : max(base * 2, switches.last ?? base)
+        // Default resolution: 12 MP (the iPhone camera default), otherwise the largest available.
+        let defaultMP = mps.contains(12) ? 12 : (mps.last ?? 12)
 
         DispatchQueue.main.async {
             self.hasUltraWide = ultra
+            self.qualityZoomLimit = qualityLimit
             self.baseZoom = base
             self.zoomFactor = zoom
             self.position = pos
@@ -293,7 +300,9 @@ final class CameraModel: NSObject, ObservableObject {
             self.manualFocus = false
             self.manualWB = false
             self.availableMegapixels = mps
-            if !mps.contains(self.selectedMegapixels) { self.selectedMegapixels = mps.first ?? 12 }
+            if !mps.contains(self.selectedMegapixels) || self.selectedMegapixels < 12 {
+                self.selectedMegapixels = defaultMP
+            }
             self.rawSupported = raw
             if !raw && self.photoFormat == .raw { self.photoFormat = .heif }
         }

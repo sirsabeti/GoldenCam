@@ -109,6 +109,9 @@ struct ContentView: View {
         .onChange(of: camera.mode) { _, newValue in
             if newValue == .video { finder.cancel() }
         }
+        .onChange(of: finder.phase) { _, newValue in
+            if newValue == .locked { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+        }
     }
 
     private func setup() {
@@ -116,7 +119,11 @@ struct ContentView: View {
             handleCaptured(data)
         }
         finder.onZoomRequest = { ratio in
-            camera.setZoom(camera.zoomFactor * ratio, ramp: true) { old, new in
+            // Stay within real lenses / full-resolution crops so quality never drops.
+            let wanted = camera.zoomFactor * ratio
+            let limit = max(camera.qualityZoomLimit, camera.zoomFactor)
+            finder.setNeedsCloser(wanted > limit * 1.15)
+            camera.setZoom(min(wanted, limit), ramp: true) { old, new in
                 if old > 0 { finder.zoomed(by: new / old) }
             }
         }
@@ -233,9 +240,16 @@ struct ContentView: View {
                         .onEnded { value in tapToFocus(value.location) }
                 )
 
-            CompositionOverlay(kind: overlay, variant: variant)
-                .stroke(overlayColor.opacity(0.7), lineWidth: 0.8)
-                .allowsHitTesting(false)
+            if finderActive, let rule = finder.rule {
+                // The rule the AI picked
+                CompositionOverlay(kind: rule, variant: finder.ruleVariant)
+                    .stroke(accent.opacity(0.6), lineWidth: 1)
+                    .allowsHitTesting(false)
+            } else {
+                CompositionOverlay(kind: overlay, variant: variant)
+                    .stroke(overlayColor.opacity(0.7), lineWidth: 0.8)
+                    .allowsHitTesting(false)
+            }
 
             if finderActive {
                 FinderOverlay(finder: finder, tilt: level.tilt, accent: accent)
@@ -320,24 +334,27 @@ struct ContentView: View {
         case .idle:
             return (finder.message ?? "دوربین رو سمت سوژه بگیر و ✦ رو بزن", dim)
         case .scanning:
-            return ("در حال پیدا کردن بهترین کادر…  \(finder.countdown)", accent)
+            return ("در حال پیدا کردن سوژه…  \(finder.countdown)", accent)
+        case .framing:
+            return ("در حال تنظیم اندازه‌ی سوژه…", accent)
         case .guiding:
             if finder.lost { return ("سوژه گم شد، آروم برگرد سمتش", .orange) }
-            guard let b = finder.box else { return ("…", accent) }
-            return (directionText(b), accent)
-        case .framing:
-            return ("وسط شد، در حال کادربندی…", accent)
+            guard let f = finder.focal, let t = finder.target else { return ("…", accent) }
+            let rule = finder.rule?.title ?? ""
+            return ("\(rule) · " + directionText(focal: f, target: t), accent)
         case .locked:
-            return ("\(finder.label ?? "سوژه") — آماده‌ست، بزن!", .green)
+            let rule = finder.rule?.title ?? ""
+            if finder.needsCloser { return ("\(rule) ✓ · برای جزئیات بیشتر نزدیک‌تر برو", .green) }
+            return ("\(finder.label ?? "سوژه") روی \(rule) — بزن!", .green)
         }
     }
 
-    private func directionText(_ b: CGRect) -> String {
-        let dx = b.midX - 0.5
-        let dy = b.midY - 0.5
+    private func directionText(focal f: CGPoint, target t: CGPoint) -> String {
+        let dx = f.x - t.x
+        let dy = f.y - t.y
         var parts: [String] = []
-        if dx > 0.06 { parts.append("راست") } else if dx < -0.06 { parts.append("چپ") }
-        if dy > 0.06 { parts.append("پایین") } else if dy < -0.06 { parts.append("بالا") }
+        if dx > 0.035 { parts.append("راست") } else if dx < -0.035 { parts.append("چپ") }
+        if dy > 0.035 { parts.append("پایین") } else if dy < -0.035 { parts.append("بالا") }
         if parts.isEmpty { return "همین‌جا نگهش دار…" }
         return "گوشی رو کمی به " + parts.joined(separator: " و ") + " ببر"
     }

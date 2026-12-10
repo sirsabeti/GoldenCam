@@ -223,17 +223,82 @@ struct CompositionOverlay: Shape {
 
         let portrait = r.height > r.width
         let mapped = pts.map { q -> CGPoint in
-            var u = q.x / phi
-            var v = q.y
-            if portrait { swap(&u, &v) }
-            switch variant % 4 {
-            case 1: u = 1 - u
-            case 2: u = 1 - u; v = 1 - v
-            case 3: v = 1 - v
-            default: break
-            }
-            return CGPoint(x: r.minX + u * r.width, y: r.minY + v * r.height)
+            let n = CompositionOverlay.mapSpiral(q, variant: variant, portrait: portrait)
+            return CGPoint(x: r.minX + n.x * r.width, y: r.minY + n.y * r.height)
         }
         p.addLines(mapped)
     }
+
+    /// Golden-rectangle coordinates (φ × 1) → normalized frame coordinates.
+    static func mapSpiral(_ q: CGPoint, variant: Int, portrait: Bool) -> CGPoint {
+        let phi: CGFloat = (1 + sqrt(5)) / 2
+        var u = q.x / phi
+        var v = q.y
+        if portrait { swap(&u, &v) }
+        switch variant % 4 {
+        case 1: u = 1 - u
+        case 2: u = 1 - u; v = 1 - v
+        case 3: v = 1 - v
+        default: break
+        }
+        return CGPoint(x: u, y: v)
+    }
+
+    /// The point the golden spiral converges to.
+    static func spiralEye(variant: Int, portrait: Bool) -> CGPoint {
+        let phi: CGFloat = (1 + sqrt(5)) / 2
+        var x: CGFloat = 0, y: CGFloat = 0, w: CGFloat = phi, h: CGFloat = 1
+        for k in 0..<40 {
+            let s = min(w, h)
+            switch k % 4 {
+            case 0: x += s; w -= s
+            case 1: y += s; h -= s
+            case 2: w -= s
+            default: h -= s
+            }
+        }
+        return mapSpiral(CGPoint(x: x + w / 2, y: y + h / 2), variant: variant, portrait: portrait)
+    }
+}
+
+/// A place in the frame where a composition rule wants the subject.
+struct PowerPoint {
+    var kind: OverlayKind
+    var variant: Int
+    var point: CGPoint
+}
+
+enum PowerPoints {
+    /// Every power point of every rule, for a portrait 3:4 frame (normalized, top-left origin).
+    static let all: [PowerPoint] = {
+        var out: [PowerPoint] = []
+        let t: CGFloat = 1.0 / 3.0
+        for p in [CGPoint(x: t, y: t), CGPoint(x: 1 - t, y: t), CGPoint(x: t, y: 1 - t), CGPoint(x: 1 - t, y: 1 - t)] {
+            out.append(PowerPoint(kind: .thirds, variant: 0, point: p))
+        }
+        let g: CGFloat = 0.381966
+        for p in [CGPoint(x: g, y: g), CGPoint(x: 1 - g, y: g), CGPoint(x: g, y: 1 - g), CGPoint(x: 1 - g, y: 1 - g)] {
+            out.append(PowerPoint(kind: .phi, variant: 0, point: p))
+        }
+        for v in 0..<4 {
+            out.append(PowerPoint(kind: .spiral, variant: v,
+                                  point: CompositionOverlay.spiralEye(variant: v, portrait: true)))
+        }
+        // Golden triangles: feet of the perpendiculars, in real 3:4 geometry
+        let W: CGFloat = 3, H: CGFloat = 4
+        for v in 0..<2 {
+            let flip = v == 1
+            let a = flip ? CGPoint(x: W, y: 0) : CGPoint(x: 0, y: 0)
+            let b = flip ? CGPoint(x: 0, y: H) : CGPoint(x: W, y: H)
+            let cs = flip ? [CGPoint(x: 0, y: 0), CGPoint(x: W, y: H)] : [CGPoint(x: W, y: 0), CGPoint(x: 0, y: H)]
+            for c in cs {
+                let dx = b.x - a.x, dy = b.y - a.y
+                let k = ((c.x - a.x) * dx + (c.y - a.y) * dy) / (dx * dx + dy * dy)
+                out.append(PowerPoint(kind: .triangles, variant: v,
+                                      point: CGPoint(x: (a.x + k * dx) / W, y: (a.y + k * dy) / H)))
+            }
+        }
+        out.append(PowerPoint(kind: .center, variant: 0, point: CGPoint(x: 0.5, y: 0.5)))
+        return out
+    }()
 }

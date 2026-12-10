@@ -4,10 +4,10 @@ import Vision
 
 enum FinderPhase: Equatable {
     case idle      // waiting for ✦
-    case scanning  // 4 second countdown, picking the subject
-    case guiding   // telling the user where to move the phone
-    case framing   // subject centered, zooming in
-    case locked    // ready to shoot
+    case scanning  // countdown, picking the subject
+    case framing   // zooming so the subject has a good size
+    case guiding   // moving the subject onto the chosen rule's power point
+    case locked    // composition done, ready to shoot
 }
 
 /// "Find my shot": picks a subject with Apple Vision (faces, people, objectness saliency),
@@ -24,6 +24,14 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published private(set) var isPerson = false
     @Published private(set) var lost = false
     @Published private(set) var message: String?
+    /// Composition the AI chose: rule, its variant and the power point for the subject.
+    @Published private(set) var rule: OverlayKind?
+    @Published private(set) var ruleVariant = 0
+    @Published private(set) var target: CGPoint?
+    /// The subject's point that should sit on the target (eyes for people).
+    @Published private(set) var focal: CGPoint?
+    /// The best size would need more zoom than the lenses give without losing quality.
+    @Published private(set) var needsCloser = false
 
     /// Ask the camera to multiply its zoom by this factor.
     var onZoomRequest: ((CGFloat) -> Void)?
@@ -58,10 +66,13 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         var rect: CGRect
         var score: CGFloat
         var isPerson: Bool
+        var focalY: CGFloat // where the "eye" of the subject is, as a fraction of its height
     }
 
     private var tracked: CGRect?
     private var trackedIsPerson = false
+    private var trackedFocalY: CGFloat = 0.5
+    private var focalY: CGFloat = 0.5 // main-thread copy
     private var lostFrames = 0
     private var lastRun: CFAbsoluteTime = 0
     private let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -90,6 +101,10 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         isPerson = false
         lost = false
         message = nil
+        rule = nil
+        target = nil
+        focal = nil
+        needsCloser = false
         withShared {
             $0.stage = .scanning
             $0.reset = true
@@ -107,6 +122,10 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         box = nil
         label = nil
         lost = false
+        rule = nil
+        target = nil
+        focal = nil
+        needsCloser = false
         withShared {
             $0.stage = .idle
             $0.reset = true
@@ -119,6 +138,10 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         guard k.isFinite, k > 0, abs(k - 1) > 0.001 else { return }
         if let b = box { box = ShotFinder.scale(b, k) }
         withShared { $0.pendingScale *= k }
+    }
+
+    func setNeedsCloser(_ v: Bool) {
+        needsCloser = v
     }
 
     private func tick(_ token: Int) {
@@ -139,53 +162,106 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             message = "سوژه‌ای پیدا نشد، دوباره امتحان کن"
             return
         }
-        phase = .guiding
         withShared {
-            $0.stage = .guiding
+            $0.stage = .framing
             $0.wantLabel = true
         }
         onFocusRequest?(CGPoint(x: b.midX, y: b.midY))
-        evaluate()
+        startFraming(b)
     }
 
-    private func receive(box newBox: CGRect?, isPerson person: Bool, lost isLost: Bool, label newLabel: String?, labelDone: Bool) {
+    private func receive(box newBox: CGRect?, isPerson person: Bool, focalY fy: CGFloat,
+                         lost isLost: Bool, label newLabel: String?, labelDone: Bool) {
         guard phase != .idle else { return }
         if let newBox { box = newBox }
         isPerson = person
+        focalY = fy
         lost = isLost
         if labelDone { label = newLabel ?? (person ? "person" : "subject") }
+        if let b = box { focal = CGPoint(x: b.midX, y: b.minY + b.height * fy) }
         evaluate()
     }
 
-    private func evaluate() {
-        guard let b = box else { return }
-        let dx = b.midX - 0.5
-        let dy = b.midY - 0.5
-        switch phase {
-        case .guiding:
-            if !lost && abs(dx) < 0.06 && abs(dy) < 0.06 { startFraming(b) }
-        case .locked:
-            if abs(dx) > 0.16 || abs(dy) > 0.16 { phase = .guiding }
-        default:
-            break
-        }
-    }
-
+    /// Step 1: give the subject a good size (zoom stays within real-lens quality).
     private func startFraming(_ b: CGRect) {
         phase = .framing
         framingToken += 1
         let token = framingToken
-        onFocusRequest?(CGPoint(x: b.midX, y: b.midY))
 
-        let desired: CGFloat = isPerson ? 0.6 : 0.5
+        // Leave room around the subject so it can sit on a power point.
+        let desired: CGFloat = isPerson ? 0.5 : 0.38
         var ratio = desired / max(b.width, b.height, 0.02)
-        ratio = min(max(ratio, 0.6), 4)
-        if abs(ratio - 1) > 0.15 { onZoomRequest?(ratio) }
+        ratio = min(max(ratio, 0.6), 3)
+        // Never zoom so far that the subject leaves the frame.
+        let edges = [abs(b.minX - 0.5), abs(b.maxX - 0.5), abs(b.minY - 0.5), abs(b.maxY - 0.5)]
+        let fitLimit = 0.47 / max(edges.max() ?? 0.5, 0.05)
+        if ratio > 1 { ratio = min(ratio, max(1, fitLimit)) }
+        let zooming = abs(ratio - 1) > 0.12
+        if zooming { onZoomRequest?(ratio) }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (zooming ? 1.1 : 0.3)) { [weak self] in
             guard let self, self.framingToken == token, self.phase == .framing else { return }
-            self.phase = .locked
-            if let nb = self.box { self.onFocusRequest?(CGPoint(x: nb.midX, y: nb.midY)) }
+            self.chooseComposition()
+        }
+    }
+
+    /// Step 2: try every power point of every rule and pick the best one for this subject.
+    private func chooseComposition() {
+        guard let b = box else { return }
+        let f = CGPoint(x: b.midX, y: b.minY + b.height * focalY)
+        let large = max(b.width, b.height) > 0.5
+
+        var best: PowerPoint?
+        var bestCost = CGFloat.greatestFiniteMagnitude
+        for p in PowerPoints.all {
+            let dx = p.point.x - f.x
+            let dy = p.point.y - f.y
+            var cost = hypot(dx, dy)
+
+            // Where the subject box would end up; it must stay inside the frame.
+            let moved = b.offsetBy(dx: dx, dy: dy)
+            let out = max(0, -moved.minX, moved.maxX - 1, -moved.minY, moved.maxY - 1)
+            cost += out * 4
+
+            switch p.kind {
+            case .thirds: cost += 0
+            case .phi: cost += 0.015
+            case .spiral: cost += large ? 0.2 : 0.03
+            case .triangles: cost += 0.04
+            case .center: cost += large ? -0.05 : 0.15
+            default: cost += 0.1
+            }
+            // People: eyes belong in the upper part of the frame.
+            if isPerson && p.point.y > 0.5 { cost += 1 }
+
+            if cost < bestCost {
+                bestCost = cost
+                best = p
+            }
+        }
+        guard let chosen = best else { return }
+        rule = chosen.kind
+        ruleVariant = chosen.variant
+        target = chosen.point
+        phase = .guiding
+        withShared { $0.stage = .guiding }
+        evaluate()
+    }
+
+    /// Step 3: follow the subject until its focal point sits on the target.
+    private func evaluate() {
+        guard let f = focal, let t = target, !lost else { return }
+        let d = hypot(f.x - t.x, f.y - t.y)
+        switch phase {
+        case .guiding:
+            if d < 0.035 {
+                phase = .locked
+                if let b = box { onFocusRequest?(CGPoint(x: b.midX, y: b.midY)) }
+            }
+        case .locked:
+            if d > 0.08 { phase = .guiding }
+        default:
+            break
         }
     }
 
@@ -235,6 +311,7 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                     tracked = best.rect
                 }
                 trackedIsPerson = best.isPerson
+                trackedFocalY = best.focalY
             }
         } else if let t = tracked {
             if let m = match(candidates, to: t) {
@@ -252,11 +329,12 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
         let out = tracked
         let person = trackedIsPerson
+        let fy = trackedFocalY
         let isLost = lostFrames > 6
         let labelText = newLabel
         let done = labelDone
         DispatchQueue.main.async {
-            self.receive(box: out, isPerson: person, lost: isLost, label: labelText, labelDone: done)
+            self.receive(box: out, isPerson: person, focalY: fy, lost: isLost, label: labelText, labelDone: done)
         }
     }
 
@@ -270,10 +348,10 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                            y: f.minY - f.height * 0.5,
                            width: f.width * 2.2,
                            height: f.height * 2.6).intersection(unit)
-            if !r.isNull { out.append(Candidate(rect: r, score: 3 + area(f) * 5, isPerson: true)) }
+            if !r.isNull { out.append(Candidate(rect: r, score: 3 + area(f) * 5, isPerson: true, focalY: 0.35)) }
         }
         for h in humans where !faces.contains(where: { h.contains(CGPoint(x: $0.midX, y: $0.midY)) }) {
-            out.append(Candidate(rect: h, score: 2 + area(h), isPerson: true))
+            out.append(Candidate(rect: h, score: 2 + area(h), isPerson: true, focalY: 0.1))
         }
         for o in objectRequest.results?.first?.salientObjects ?? [] {
             let r = flip(o.boundingBox)
@@ -282,7 +360,7 @@ final class ShotFinder: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             let centerWeight = 1 - min(1, hypot(r.midX - 0.5, r.midY - 0.5) * 1.2)
             let sizeWeight: CGFloat = a < 0.25 ? 1 : max(0.2, 1 - (a - 0.25) * 2)
             let score = CGFloat(o.confidence) * (0.6 + 0.4 * centerWeight) * sizeWeight
-            out.append(Candidate(rect: r, score: score, isPerson: false))
+            out.append(Candidate(rect: r, score: score, isPerson: false, focalY: 0.5))
         }
         return out
     }
@@ -382,31 +460,19 @@ struct FinderOverlay: View {
             let color: Color = finder.phase == .locked ? .green : accent
 
             ZStack {
-                // Horizon line through the center crosshair
+                // Small horizon level in the middle
                 Rectangle()
-                    .fill(color.opacity(0.9))
-                    .frame(width: s.width * 0.38, height: 1.5)
+                    .fill(Color.white.opacity(0.7))
+                    .frame(width: s.width * 0.22, height: 1.2)
                     .rotationEffect(.degrees(-tilt))
-                    .position(c)
-                Rectangle()
-                    .fill(color)
-                    .frame(width: 1.5, height: 14)
                     .position(c)
 
                 if let b = finder.box, finder.phase != .scanning {
                     let r = CGRect(x: b.minX * s.width, y: b.minY * s.height,
                                    width: b.width * s.width, height: b.height * s.height)
 
-                    if finder.phase == .guiding {
-                        Path { p in
-                            p.move(to: c)
-                            p.addLine(to: CGPoint(x: r.midX, y: r.midY))
-                        }
-                        .stroke(color, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-                    }
-
                     RoundedRectangle(cornerRadius: 12)
-                        .stroke(color, lineWidth: 2.5)
+                        .stroke(color.opacity(0.9), lineWidth: 2)
                         .frame(width: max(r.width, 10), height: max(r.height, 10))
                         .position(x: r.midX, y: r.midY)
 
@@ -421,6 +487,34 @@ struct FinderOverlay: View {
                         .position(x: min(max(r.minX + 55, 55), s.width - 55),
                                   y: min(max(r.maxY - 14, 14), s.height - 14))
                     }
+                }
+
+                if let t = finder.target, let f = finder.focal {
+                    let tp = CGPoint(x: t.x * s.width, y: t.y * s.height)
+                    let fp = CGPoint(x: f.x * s.width, y: f.y * s.height)
+
+                    if finder.phase == .guiding {
+                        Path { p in
+                            p.move(to: fp)
+                            p.addLine(to: tp)
+                        }
+                        .stroke(color, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                    }
+                    // Power point chosen by the AI
+                    Circle()
+                        .stroke(color, lineWidth: 2.5)
+                        .frame(width: 30, height: 30)
+                        .position(tp)
+                    Circle()
+                        .fill(color.opacity(0.25))
+                        .frame(width: 30, height: 30)
+                        .position(tp)
+                    // Subject's focal point (eyes / center)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 9, height: 9)
+                        .shadow(radius: 2)
+                        .position(fp)
                 }
             }
         }
